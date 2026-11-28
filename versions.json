@@ -1,6 +1,12 @@
 {
-  "latest": "v51",
+  "latest": "v55",
   "versions": [
+    {
+      "tag": "v55",
+      "date": "2026-11-29",
+      "note": "단독 확대(빠른 일시정지/재개), 시청 모드 채팅 접기·펼침 기억, 채팅 새 창 분리(글자 크기 조절), 방향키 타임머신(마지막 클릭 방송 기준) 추가",
+      "url": "https://github.com/SiwonH/chzzk-multiview-chat/releases/download/v55/chzzk_chat.py"
+    },
     {
       "tag": "v51",
       "date": "2026-11-28",
