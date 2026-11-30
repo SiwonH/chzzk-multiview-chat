@@ -11,7 +11,7 @@ import webbrowser
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-APP_VERSION = "v55"
+APP_VERSION = "v56"
 GITHUB_REPO = "SiwonH/chzzk-multiview-chat"
 GITHUB_ASSET_NAME = "chzzk_chat.py"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15"
@@ -1715,7 +1715,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         body.chat-popup-mode .mode-dock-wrap,
         body.chat-popup-mode .global-header-tools,
         body.chat-popup-mode .focus-chat-expand-tab,
-        body.chat-popup-mode .undo-toast {
+        body.chat-popup-mode .undo-toast,
+        body.chat-popup-mode #popup-focus-resizer {
             display: none !important;
         }
         body.focus-mode.chat-popup-mode .chat-box.is-focused.popup-chat-shell {
@@ -1735,6 +1736,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         body.chat-popup-mode .popup-chat-shell .focus-chat-bar-wrap {
             display: block !important;
+        }
+        body.video-popup-mode .wrapper,
+        body.video-popup-mode .mode-dock-wrap,
+        body.video-popup-mode .global-header-tools,
+        body.video-popup-mode .btn-video-focus {
+            display: none !important;
+        }
+        body.focus-mode.video-popup-mode:not(.focus-chat-hidden) .popup-chat-shell {
+            display: flex !important;
+            flex-direction: row;
+        }
+        body.focus-mode.video-popup-mode.focus-chat-hidden .popup-chat-shell {
+            display: none !important;
         }
         .btn-pin-toggle.has-new {
             opacity: 1;
@@ -2348,6 +2362,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="wrapper" id="wrapper"></div>
     <button type="button" class="focus-chat-expand-tab" id="btn-focus-chat-expand" title="채팅창 펼치기">◀</button>
     <div class="chat-box is-focused popup-chat-shell" id="popup-chat-shell" style="display:none;">
+        <div class="focus-resizer" id="popup-focus-resizer" title="드래그: 채팅창 너비 조절 | 더블클릭: 기본 너비 초기화"></div>
         <div class="chat-pane focus-custom-active">
             <div class="focus-chat-bar-wrap" aria-label="분리된 채팅창 제어">
                 <div class="focus-chat-bar" id="popup-chat-bar"></div>
@@ -2503,6 +2518,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <span class="context-menu-vol-val" id="hud-ctx-vol-val">50%</span>
         </div>
         <div class="context-menu-sep"></div>
+        <button class="context-menu-item" id="hud-ctx-video-popup">
+            <span>🪟 영상 새 창에서 보기</span>
+            <span class="context-menu-shortcut">독립 창</span>
+        </button>
         <button class="context-menu-item" id="hud-ctx-open-live">
             <span>↗ 해당 채널로 이동</span>
             <span class="context-menu-shortcut">새 탭</span>
@@ -2571,7 +2590,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <script>
         const INITIAL_FROM_SERVER = __CHANNELS_JSON__;
-        const IS_CHAT_POPUP = new URLSearchParams(window.location.search).get("chatPopup") === "1";
+        const URL_PARAMS = new URLSearchParams(window.location.search);
+        const IS_CHAT_POPUP = URL_PARAMS.get("chatPopup") === "1";
+        const VIDEO_POPUP_CHANNEL_ID = URL_PARAMS.get("videoPopup") === "1" ? (URL_PARAMS.get("channelId") || "") : "";
+        const IS_VIDEO_POPUP = !!VIDEO_POPUP_CHANNEL_ID;
+        const IS_ANY_POPUP = IS_CHAT_POPUP || IS_VIDEO_POPUP;
         const FOCUS_CHAT_CHANNEL = "chzzk_multiview_chat_popup_v1";
         const STORAGE_CHANNELS_KEY = "chzzk_multiview_saved_channels";
         const PALETTE = [
@@ -2602,7 +2625,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             localStorage.setItem("chzzk_chat_font_size", currentFontSize);
             const valEl = document.getElementById("font-size-val");
             if (valEl) valEl.textContent = currentFontSize;
-            if (!IS_CHAT_POPUP && typeof broadcastPopupFontSize === "function") {
+            if (!IS_ANY_POPUP && typeof broadcastPopupFontSize === "function") {
                 broadcastPopupFontSize(currentFontSize);
             }
 
@@ -2865,6 +2888,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     refreshHudContextMenu();
                 }
             };
+            document.getElementById("hud-ctx-video-popup").onclick = () => {
+                const cid = hudCtxChannelId;
+                closeHudContextMenu();
+                if (cid) openVideoPopupWindow(cid);
+            };
             document.getElementById("hud-ctx-open-live").onclick = () => {
                 const cid = hudCtxChannelId;
                 closeHudContextMenu();
@@ -2954,6 +2982,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         function syncAllClientAudio() {
             syncMasterVolumeUI();
             clientMap.forEach(c => c.applyAudioState());
+            if (videoPopupClient && !videoPopupClient.isDestroyed) {
+                videoPopupClient.applyAudioState();
+            }
+            if (!IS_ANY_POPUP && chatPopupBc) {
+                try { chatPopupBc.postMessage({ type: "master_audio", masterVolume, masterMuted }); } catch (e) {}
+            }
             if (focusedClient) {
                 renderFocusVideoHud();
                 renderFocusRadioDock();
@@ -2974,6 +3008,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const overlayStrokeSliderEl = document.getElementById("overlay-stroke-slider");
         const overlayStrokeValEl = document.getElementById("overlay-stroke-val");
         let focusedClient = null;
+        let videoPopupClient = null;
+        let toggleVideoPopupChat = null;
+        let renderVideoPopupHud = null;
         let focusPrevFullscreen = false;
         let focusSuspendedClients = [];
         let focusActiveVideoIds = [];
@@ -3000,6 +3037,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let isChatPoppedOut = false;
         let chatPopupWin = null;
         const chatPopupBc = (typeof BroadcastChannel !== "undefined") ? new BroadcastChannel(FOCUS_CHAT_CHANNEL) : null;
+        const popupChannelSubs = new Map();
+        const videoPopupSavedStates = new Map();
         let focusOverlayAlphaPct = loadSavedPct(FOCUS_OVERLAY_ALPHA_KEY, 55);
         focusOverlayAlphaPct = Math.max(0, Math.min(90, focusOverlayAlphaPct));
         const savedStrokeRaw = Number(localStorage.getItem(FOCUS_OVERLAY_STROKE_KEY));
@@ -3118,7 +3157,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         function syncTopHudClearance() {
-            if (!focusedClient || !focusVideoStageEl || !focusVideoHudEl || !focusVideoGridEl) return;
+            const stageOwner = focusedClient || videoPopupClient;
+            if (!stageOwner || !focusVideoStageEl || !focusVideoHudEl || !focusVideoGridEl) return;
             const isTopVisible = focusVideoStageEl.classList.contains("top-hud-active");
             const panels = focusVideoGridEl.querySelectorAll(".video-panel");
             if (!isTopVisible) {
@@ -3149,13 +3189,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         function wakeTopHud(durationMs = 2000) {
-            if (!focusedClient || !focusVideoStageEl) return;
+            if ((!focusedClient && !videoPopupClient) || !focusVideoStageEl) return;
             focusVideoStageEl.classList.add("top-hud-active");
             requestAnimationFrame(syncTopHudClearance);
             if (focusTopHudTimer) clearTimeout(focusTopHudTimer);
             focusTopHudTimer = setTimeout(() => {
                 focusTopHudTimer = null;
-                if (!focusedClient || !focusVideoStageEl) return;
+                if ((!focusedClient && !videoPopupClient) || !focusVideoStageEl) return;
                 const keepTop =
                     (hudCtxMenuEl && hudCtxMenuEl.classList.contains("open") && hudCtxSource === "hud") ||
                     (focusOverlayPopoverEl && focusOverlayPopoverEl.classList.contains("open")) ||
@@ -3170,12 +3210,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         function wakeFocusHud() {
-            if (!focusedClient || !focusVideoStageEl) return;
+            if ((!focusedClient && !videoPopupClient) || !focusVideoStageEl) return;
             focusVideoStageEl.classList.add("hud-active");
             if (focusHudTimer) clearTimeout(focusHudTimer);
             focusHudTimer = setTimeout(() => {
                 focusHudTimer = null;
-                if (!focusedClient || !focusVideoStageEl) return;
+                if ((!focusedClient && !videoPopupClient) || !focusVideoStageEl) return;
                 const overControls =
                     (hudCtxMenuEl && hudCtxMenuEl.classList.contains("open")) ||
                     (focusOverlayPopoverEl && focusOverlayPopoverEl.classList.contains("open")) ||
@@ -3304,21 +3344,38 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             setWatchChatCollapsed(!isWatchChatHidden());
         }
 
-        function getPopupStateSnapshot(includeLogs = false) {
-            const sources = getFocusedChatSourceSet();
+        function isChannelSubscribedByAnyPopup(channelId) {
+            if (!channelId) return false;
+            if (isChatPoppedOut && getFocusedChatSourceSet().has(channelId)) return true;
+            for (const subSet of popupChannelSubs.values()) {
+                if (subSet.has(channelId)) return true;
+            }
+            return false;
+        }
+
+        function buildPopupStateForSelection(chatMerged, chatSelectedIds, includeLogs = false, fallbackFocusId = null) {
+            const validIds = Array.isArray(chatSelectedIds)
+                ? chatSelectedIds.filter(id => clientMap.has(id))
+                : [];
+            const fallbackId = fallbackFocusId && clientMap.has(fallbackFocusId)
+                ? fallbackFocusId
+                : (focusedClient ? focusedClient.channel.id : (activeChannels[0]?.id || null));
+            const finalIds = validIds.length > 0 ? validIds : (fallbackId ? [fallbackId] : []);
+            const sources = new Set(finalIds);
             const channels = activeChannels.map(ch => ({
                 id: ch.id,
                 name: ch.name,
                 color: getFocusRoomColor(ch.id),
             }));
+            const refClient = focusedClient || clientMap.get(finalIds[0]) || clientMap.get(activeChannels[0]?.id);
             const snap = {
                 channels,
-                focusedChannelId: focusedClient ? focusedClient.channel.id : (activeChannels[0]?.id || null),
-                chatMerged: !!focusChatMerged,
+                focusedChannelId: fallbackId,
+                chatMerged: !!chatMerged,
                 chatSelectedIds: Array.from(sources),
                 fontSize: currentFontSize,
-                isPinHidden: !!(focusedClient && focusedClient.isPinHidden),
-                pinHeightPct: focusedClient?.pinPanelEl?.style?.height || "20%",
+                isPinHidden: !!(refClient && refClient.isPinHidden),
+                pinHeightPct: refClient?.pinPanelEl?.style?.height || "20%",
             };
             if (includeLogs) {
                 const chatPool = [];
@@ -3337,15 +3394,74 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             return snap;
         }
 
+        function getPopupStateSnapshot(includeLogs = false) {
+            return buildPopupStateForSelection(
+                !!focusChatMerged,
+                Array.from(getFocusedChatSourceSet()),
+                includeLogs,
+                focusedClient ? focusedClient.channel.id : (activeChannels[0]?.id || null)
+            );
+        }
+
         function broadcastPopupState(includeLogs = false) {
-            if (IS_CHAT_POPUP || !chatPopupBc || !isChatPoppedOut || !focusedClient) return;
+            if (IS_ANY_POPUP || !chatPopupBc || !isChatPoppedOut || !focusedClient) return;
             try {
                 chatPopupBc.postMessage({ type: "state", payload: getPopupStateSnapshot(includeLogs) });
             } catch (e) {}
         }
 
+        function openVideoPopupWindow(channelId) {
+            if (!channelId || IS_ANY_POPUP) return;
+            const url = `/?videoPopup=1&channelId=${encodeURIComponent(channelId)}`;
+            const win = window.open(
+                url,
+                `chzzk_video_popup_${channelId}`,
+                "popup=yes,width=960,height=580,resizable=yes,scrollbars=yes"
+            );
+            if (!win) {
+                showUndoToast("팝업이 차단되었습니다. 브라우저 팝업 허용을 확인하세요.", null);
+                return;
+            }
+            try { win.focus(); } catch (e) {}
+
+            const c = clientMap.get(channelId);
+            if (!c || c.isDestroyed) return;
+
+            if (focusedClient) {
+                if (focusStreamSavedStates.has(channelId)) {
+                    const st = focusStreamSavedStates.get(channelId);
+                    st.wasVideoOpen = false;
+                }
+                focusSuspendedClients = focusSuspendedClients.filter(x => x !== c);
+
+                if (focusAudioOnlyIds.includes(channelId)) {
+                    focusAudioOnlyIds = focusAudioOnlyIds.filter(id => id !== channelId);
+                    c.isAudioOnlyStream = false;
+                    returnVideoPanelToColumn(c);
+                    c.setVideoOpen(false);
+                    layoutFocusVideoPanels();
+                    return;
+                }
+                if (focusActiveVideoIds.includes(channelId)) {
+                    if (focusActiveVideoIds.length >= 2) {
+                        if (focusSoloId === channelId) focusSoloId = null;
+                        focusActiveVideoIds = focusActiveVideoIds.filter(id => id !== channelId);
+                        focusStreamSavedStates.delete(channelId);
+                        returnVideoPanelToColumn(c);
+                        c.setVideoOpen(false);
+                        layoutFocusVideoPanels();
+                    } else {
+                        exitFocusMode();
+                        c.setVideoOpen(false);
+                    }
+                    return;
+                }
+            }
+            c.setVideoOpen(false);
+        }
+
         function openChatPopupWindow() {
-            if (!focusedClient || IS_CHAT_POPUP) return;
+            if (!focusedClient || IS_ANY_POPUP) return;
             if (chatPopupWin && !chatPopupWin.closed) {
                 isChatPoppedOut = true;
                 syncFocusChatHiddenUI();
@@ -3384,11 +3500,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (focusChatExpandBtnEl) {
             focusChatExpandBtnEl.onclick = (e) => {
                 e.stopPropagation();
+                if (IS_VIDEO_POPUP && typeof toggleVideoPopupChat === "function") {
+                    toggleVideoPopupChat();
+                    return;
+                }
                 toggleWatchChat();
             };
         }
 
-        if (!IS_CHAT_POPUP && chatPopupBc) {
+        if (!IS_ANY_POPUP && chatPopupBc) {
             chatPopupBc.onmessage = (ev) => {
                 const msg = ev?.data;
                 if (!msg || typeof msg !== "object") return;
@@ -3427,6 +3547,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     if (focusedClient.focusPinListEl) {
                         focusedClient.focusPinListEl.innerHTML = `<div class="pinned-empty">스트리머·매니저 채팅이 여기에 표시됩니다.</div>`;
                     }
+                } else if (msg.type === "video_popup_request_state" && msg.popupId) {
+                    const snap = buildPopupStateForSelection(
+                        !!msg.chatMerged,
+                        msg.chatSelectedIds,
+                        !!msg.includeLogs,
+                        msg.defaultChannelId
+                    );
+                    popupChannelSubs.set(msg.popupId, new Set(snap.chatSelectedIds));
+                    videoPopupSavedStates.set(msg.popupId, {
+                        chatMerged: snap.chatMerged,
+                        chatSelectedIds: snap.chatSelectedIds.slice(),
+                        defaultChannelId: msg.defaultChannelId || null,
+                    });
+                    try {
+                        chatPopupBc.postMessage({ type: "video_popup_state", targetPopupId: msg.popupId, payload: snap });
+                    } catch (e) {}
+                } else if (msg.type === "video_popup_unsubscribe" && msg.popupId) {
+                    popupChannelSubs.delete(msg.popupId);
+                    videoPopupSavedStates.delete(msg.popupId);
                 }
             };
             window.addEventListener("focus", () => {
@@ -4594,14 +4733,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (px == null) {
                 document.documentElement.style.removeProperty("--focus-chat-width");
                 if (persist) localStorage.removeItem(FOCUS_CHAT_WIDTH_KEY);
-                if (focusedClient) requestAnimationFrame(syncTopHudClearance);
+                if (focusedClient || videoPopupClient) requestAnimationFrame(syncTopHudClearance);
                 return;
             }
             const maxPx = Math.max(260, Math.min(560, Math.floor(window.innerWidth * 0.48)));
             const clamped = Math.max(220, Math.min(maxPx, Math.round(px)));
             document.documentElement.style.setProperty("--focus-chat-width", `${clamped}px`);
             if (persist) localStorage.setItem(FOCUS_CHAT_WIDTH_KEY, String(clamped));
-            if (focusedClient) requestAnimationFrame(syncTopHudClearance);
+            if (focusedClient || videoPopupClient) requestAnimationFrame(syncTopHudClearance);
         }
 
         function endFocusResize() {
@@ -4620,7 +4759,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             document.addEventListener("mousedown", (e) => {
                 const resizer = e.target.closest(".focus-resizer");
-                if (!resizer || !focusedClient) return;
+                if (!resizer || (!focusedClient && !IS_VIDEO_POPUP)) return;
                 e.preventDefault();
                 activeFocusResizer = resizer;
                 resizer.classList.add("dragging");
@@ -4629,7 +4768,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             });
 
             window.addEventListener("mousemove", (e) => {
-                if (!activeFocusResizer || !focusedClient) return;
+                if (!activeFocusResizer || (!focusedClient && !IS_VIDEO_POPUP)) return;
                 const colBody = activeFocusResizer.parentElement;
                 if (!colBody) return;
                 const rect = colBody.getBoundingClientRect();
@@ -4655,6 +4794,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         function handleFocusPanelDblClick(client) {
+            if (IS_VIDEO_POPUP) {
+                toggleOsFullscreen();
+                return;
+            }
             if (client) lastActiveVideoId = client.channel.id;
             if (!focusedClient) {
                 enterFocusMode(client);
@@ -4676,6 +4819,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         document.addEventListener("fullscreenchange", () => {
+            if (IS_VIDEO_POPUP && typeof renderVideoPopupHud === "function") {
+                renderVideoPopupHud();
+                return;
+            }
             if (focusedClient) {
                 syncFocusChatHiddenUI();
                 renderFocusVideoHud();
@@ -4683,6 +4830,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
 
         function getArrowSeekTargetClient() {
+            if (IS_VIDEO_POPUP) {
+                return (videoPopupClient && !videoPopupClient.isDestroyed && videoPopupClient.isVideoOpen)
+                    ? videoPopupClient
+                    : null;
+            }
             if (focusedClient) {
                 if (focusSoloId) {
                     const solo = clientMap.get(focusSoloId);
@@ -4717,9 +4869,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         window.addEventListener("keydown", (e) => {
             if (IS_CHAT_POPUP) return;
-            if (e.key === "Alt" && focusedClient && focusChatOverlay) {
+            if (e.key === "Alt" && (focusedClient || IS_VIDEO_POPUP) && focusChatOverlay) {
                 e.preventDefault();
                 document.body.classList.add("alt-passthrough");
+                return;
+            }
+            if (IS_VIDEO_POPUP) {
+                if (e.key === "Escape") {
+                    if (document.fullscreenElement && document.exitFullscreen) {
+                        document.exitFullscreen().catch(() => {});
+                    }
+                    return;
+                }
+                if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable) return;
+                if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    const seekClient = getArrowSeekTargetClient();
+                    if (seekClient) {
+                        e.preventDefault();
+                        const step = e.shiftKey ? 10 : 5;
+                        seekClient.seekByKeyboard(e.key === "ArrowLeft" ? -step : step);
+                    }
+                }
                 return;
             }
             if (e.key === "Escape") {
@@ -5153,9 +5323,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         class ChatClient {
-            constructor(channel, container) {
+            constructor(channel, container, opts = {}) {
                 this.channel = channel;
                 this.container = container;
+                this.isVideoPopupClient = !!opts.videoOnly;
                 this.ws = null;
                 this.pingTimer = null;
                 this.reconnectTimer = null;
@@ -5538,8 +5709,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     this.focusPinListEl.innerHTML = `<div class="pinned-empty">스트리머·매니저 채팅이 여기에 표시됩니다.</div>`;
                 };
 
-                this.startLivePoller();
-                this.connect(false);
+                if (!this.isVideoPopupClient) {
+                    this.startLivePoller();
+                    this.connect(false);
+                }
             }
 
             flushDomOnly() {
@@ -5806,7 +5979,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         focusPendingPinQueue.splice(0, focusPendingPinQueue.length - MAX_PIN_NODES);
                     }
                 }
-                if (!IS_CHAT_POPUP && isChatPoppedOut && chatPopupBc && getFocusedChatSourceSet().has(this.channel.id)) {
+                if (!IS_ANY_POPUP && chatPopupBc && isChannelSubscribedByAnyPopup(this.channel.id)) {
                     try { chatPopupBc.postMessage({ type: "pin", entry: pinEntry }); } catch (e) {}
                 }
                 scheduleGlobalFlush(this);
@@ -5855,7 +6028,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         focusPendingMainQueue.splice(0, focusPendingMainQueue.length - MAX_MAIN_NODES_PAUSED);
                     }
                 }
-                if (!IS_CHAT_POPUP && isChatPoppedOut && chatPopupBc && getFocusedChatSourceSet().has(this.channel.id)) {
+                if (!IS_ANY_POPUP && chatPopupBc && isChannelSubscribedByAnyPopup(this.channel.id)) {
                     try { chatPopupBc.postMessage({ type: "chat", entry: chatEntry }); } catch (e) {}
                 }
                 scheduleGlobalFlush(this);
@@ -7611,12 +7784,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 }
             });
 
-            if (!IS_CHAT_POPUP) triggerGlobalToolsIntro();
+            if (!IS_ANY_POPUP) triggerGlobalToolsIntro();
         })();
 
-        function initChatPopupMode() {
-            document.body.classList.add("focus-mode", "chat-popup-mode");
-            document.title = "치지직 분리 채팅창";
+        function createPopupChatController(options = {}) {
+            const mode = options.mode === "video_popup" ? "video_popup" : "chat_popup";
+            const isVideoPopup = mode === "video_popup";
+            const popupId = options.popupId || "";
+            const defaultChannelId = options.defaultChannelId || "";
 
             const shell = document.getElementById("popup-chat-shell");
             const bar = document.getElementById("popup-chat-bar");
@@ -7629,15 +7804,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const hidePinBtn = document.getElementById("popup-hide-pin");
             const msgsEl = document.getElementById("popup-msgs");
             const scrollBottomBtn = document.getElementById("popup-scroll-bottom");
-            if (!shell || !bar || !msgsEl) return;
+            if (!shell || !bar || !msgsEl) return null;
+
+            const VP_PIN_HIDDEN_KEY = "chzzk_vp_pin_hidden";
+            const VP_PIN_HEIGHT_KEY = "chzzk_vp_pin_height";
+            const savedVpHeightNum = parseFloat(localStorage.getItem(VP_PIN_HEIGHT_KEY) || "20");
+            const initialVpPinHeight = (Number.isFinite(savedVpHeightNum) && savedVpHeightNum >= 8 && savedVpHeightNum <= 75)
+                ? `${savedVpHeightNum}%`
+                : "20%";
 
             let popupState = {
                 channels: [],
                 chatMerged: false,
-                chatSelectedIds: [],
-                isPinHidden: false,
-                pinHeightPct: "20%",
+                chatSelectedIds: defaultChannelId ? [defaultChannelId] : [],
+                isPinHidden: isVideoPopup ? (localStorage.getItem(VP_PIN_HIDDEN_KEY) === "1") : false,
+                pinHeightPct: isVideoPopup ? initialVpPinHeight : "20%",
             };
+
             const POPUP_FONT_SIZE_KEY = "chzzk_popup_chat_font_size";
             const savedPopupFontRaw = localStorage.getItem(POPUP_FONT_SIZE_KEY);
             let hasExplicitPopupFont = savedPopupFontRaw !== null;
@@ -7657,7 +7840,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 const valEl = document.getElementById("popup-font-val");
                 if (valEl) valEl.textContent = String(popupFontSize);
                 if (autoScrollMain) msgsEl.scrollTop = msgsEl.scrollHeight;
-                if (!popupState.isPinHidden && autoScrollPin) pinList.scrollTop = pinList.scrollHeight;
+                if (!popupState.isPinHidden && autoScrollPin && pinList) pinList.scrollTop = pinList.scrollHeight;
             }
             applyPopupFontSize(popupFontSize, false);
 
@@ -7699,6 +7882,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
 
             function appendPopupPin(entry) {
+                if (!pinList) return;
                 const emptyEl = pinList.querySelector(".pinned-empty");
                 if (emptyEl) emptyEl.remove();
                 const node = buildPinnedChatNode(entry, null);
@@ -7716,6 +7900,40 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 }
             }
 
+            function requestVideoPopupState(includeLogs = true) {
+                if (!isVideoPopup || !chatPopupBc) return;
+                chatPopupBc.postMessage({
+                    type: "video_popup_request_state",
+                    popupId,
+                    chatMerged: !!popupState.chatMerged,
+                    chatSelectedIds: popupState.chatSelectedIds.slice(),
+                    includeLogs: !!includeLogs,
+                    defaultChannelId,
+                });
+            }
+
+            function syncPinTitle() {
+                if (!pinTitle) return;
+                if (popupState.chatMerged) {
+                    pinTitle.textContent = "📌 통합 스트리머 · 매니저";
+                } else {
+                    const cur = popupState.channels.find(c => c.id === popupState.chatSelectedIds[0]);
+                    pinTitle.textContent = cur ? `📌 스트리머 · 매니저 (${cur.name})` : "📌 스트리머 · 매니저";
+                }
+            }
+
+            function applyPinVisibility() {
+                if (pinPanel) pinPanel.classList.toggle("hidden", !!popupState.isPinHidden);
+                if (pinResizer) pinResizer.classList.toggle("hidden", !!popupState.isPinHidden);
+                const chip = bar.querySelector(".focus-chat-chip.pin-btn");
+                if (chip) chip.classList.toggle("active", !popupState.isPinHidden);
+                if (!popupState.isPinHidden && autoScrollPin && pinList) pinList.scrollTop = pinList.scrollHeight;
+            }
+
+            function refreshOverflow() {
+                if (barWrap) barWrap.classList.toggle("has-overflow", bar.scrollHeight > 34);
+            }
+
             function renderPopupBar() {
                 bar.innerHTML = "";
                 const pinBtn = document.createElement("button");
@@ -7726,20 +7944,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 pinBtn.onclick = () => {
                     popupState.isPinHidden = !popupState.isPinHidden;
                     applyPinVisibility();
-                    if (chatPopupBc) chatPopupBc.postMessage({ type: "set_pin_hidden", hidden: popupState.isPinHidden });
+                    if (isVideoPopup) {
+                        localStorage.setItem(VP_PIN_HIDDEN_KEY, popupState.isPinHidden ? "1" : "0");
+                    } else if (chatPopupBc) {
+                        chatPopupBc.postMessage({ type: "set_pin_hidden", hidden: popupState.isPinHidden });
+                    }
                 };
                 bar.appendChild(pinBtn);
 
-                const dockBtn = document.createElement("button");
-                dockBtn.type = "button";
-                dockBtn.className = "focus-chat-chip util-btn";
-                dockBtn.textContent = "↩";
-                dockBtn.title = "새 창 닫고 본 창으로 채팅 되돌리기";
-                dockBtn.onclick = () => {
-                    if (chatPopupBc) chatPopupBc.postMessage({ type: "popup_dock_back" });
-                    window.close();
-                };
-                bar.appendChild(dockBtn);
+                if (!isVideoPopup) {
+                    const dockBtn = document.createElement("button");
+                    dockBtn.type = "button";
+                    dockBtn.className = "focus-chat-chip util-btn";
+                    dockBtn.textContent = "↩";
+                    dockBtn.title = "새 창 닫고 본 창으로 채팅 되돌리기";
+                    dockBtn.onclick = () => {
+                        if (chatPopupBc) chatPopupBc.postMessage({ type: "popup_dock_back" });
+                        window.close();
+                    };
+                    bar.appendChild(dockBtn);
+                }
 
                 const fontDownBtn = document.createElement("button");
                 fontDownBtn.type = "button";
@@ -7772,8 +7996,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     const nextMerged = !popupState.chatMerged;
                     const nextIds = nextMerged
                         ? popupState.channels.map(c => c.id)
-                        : [popupState.chatSelectedIds[0] || popupState.channels[0]?.id].filter(Boolean);
-                    if (chatPopupBc) chatPopupBc.postMessage({ type: "set_chat_filter", chatMerged: nextMerged, chatSelectedIds: nextIds });
+                        : [popupState.chatSelectedIds[0] || defaultChannelId || popupState.channels[0]?.id].filter(Boolean);
+                    if (isVideoPopup) {
+                        popupState.chatMerged = nextMerged;
+                        popupState.chatSelectedIds = nextIds;
+                        syncPinTitle();
+                        renderPopupBar();
+                        requestVideoPopupState(true);
+                    } else if (chatPopupBc) {
+                        chatPopupBc.postMessage({ type: "set_chat_filter", chatMerged: nextMerged, chatSelectedIds: nextIds });
+                    }
                 };
                 bar.appendChild(mergeBtn);
 
@@ -7802,22 +8034,65 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         } else {
                             nextIds = [ch.id];
                         }
-                        if (chatPopupBc) chatPopupBc.postMessage({ type: "set_chat_filter", chatMerged: popupState.chatMerged, chatSelectedIds: nextIds });
+                        if (isVideoPopup) {
+                            popupState.chatSelectedIds = nextIds;
+                            syncPinTitle();
+                            renderPopupBar();
+                            requestVideoPopupState(true);
+                        } else if (chatPopupBc) {
+                            chatPopupBc.postMessage({ type: "set_chat_filter", chatMerged: popupState.chatMerged, chatSelectedIds: nextIds });
+                        }
                     };
                     bar.appendChild(chip);
                 });
 
-                requestAnimationFrame(() => {
-                    if (barWrap) barWrap.classList.toggle("has-overflow", bar.scrollHeight > 34);
-                });
+                requestAnimationFrame(refreshOverflow);
             }
 
-            function applyPinVisibility() {
-                if (pinPanel) pinPanel.classList.toggle("hidden", !!popupState.isPinHidden);
-                if (pinResizer) pinResizer.classList.toggle("hidden", !!popupState.isPinHidden);
-                const chip = bar.querySelector(".focus-chat-chip.pin-btn");
-                if (chip) chip.classList.toggle("active", !popupState.isPinHidden);
-                if (!popupState.isPinHidden && autoScrollPin) pinList.scrollTop = pinList.scrollHeight;
+            function applyPayloadState(p, applyFilterFields = true) {
+                if (!p) return;
+                popupState.channels = Array.isArray(p.channels) ? p.channels : [];
+                if (applyFilterFields) {
+                    popupState.chatMerged = !!p.chatMerged;
+                    popupState.chatSelectedIds = Array.isArray(p.chatSelectedIds) ? p.chatSelectedIds : [];
+                    if (!isVideoPopup) {
+                        popupState.isPinHidden = !!p.isPinHidden;
+                        popupState.pinHeightPct = p.pinHeightPct || "20%";
+                    }
+                } else {
+                    const validIds = new Set(popupState.channels.map(c => c.id));
+                    popupState.chatSelectedIds = popupState.chatSelectedIds.filter(id => validIds.has(id));
+                    if (popupState.chatSelectedIds.length === 0) {
+                        if (defaultChannelId && validIds.has(defaultChannelId)) {
+                            popupState.chatSelectedIds = [defaultChannelId];
+                        } else if (popupState.channels[0]) {
+                            popupState.chatSelectedIds = [popupState.channels[0].id];
+                        }
+                    }
+                }
+                if (!hasExplicitPopupFont && p.fontSize) {
+                    applyPopupFontSize(p.fontSize || 20, false);
+                }
+                if (pinPanel) pinPanel.style.height = popupState.pinHeightPct;
+                syncPinTitle();
+                renderPopupBar();
+                applyPinVisibility();
+                if (applyFilterFields && Array.isArray(p.mainLogs)) {
+                    msgsEl.innerHTML = "";
+                    p.mainLogs.forEach(appendPopupChat);
+                    autoScrollMain = true;
+                    msgsEl.scrollTop = msgsEl.scrollHeight;
+                }
+                if (applyFilterFields && Array.isArray(p.pinLogs) && pinList) {
+                    pinList.innerHTML = "";
+                    if (p.pinLogs.length === 0) {
+                        pinList.innerHTML = `<div class="pinned-empty">스트리머·매니저 채팅이 여기에 표시됩니다.</div>`;
+                    } else {
+                        p.pinLogs.forEach(appendPopupPin);
+                    }
+                    autoScrollPin = true;
+                    if (!popupState.isPinHidden) pinList.scrollTop = pinList.scrollHeight;
+                }
             }
 
             msgsEl.addEventListener("scroll", () => {
@@ -7832,20 +8107,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     scrollBottomBtn.classList.remove("visible");
                 };
             }
-            pinList.addEventListener("scroll", () => {
-                autoScrollPin = (pinList.scrollHeight - pinList.scrollTop - pinList.clientHeight) <= 18;
-            });
-            if (clearPinBtn) {
+            if (pinList) {
+                pinList.addEventListener("scroll", () => {
+                    autoScrollPin = (pinList.scrollHeight - pinList.scrollTop - pinList.clientHeight) <= 18;
+                });
+            }
+            if (clearPinBtn && pinList) {
                 clearPinBtn.onclick = () => {
                     pinList.innerHTML = `<div class="pinned-empty">스트리머·매니저 채팅이 여기에 표시됩니다.</div>`;
-                    if (chatPopupBc) chatPopupBc.postMessage({ type: "clear_pins" });
+                    if (!isVideoPopup && chatPopupBc) {
+                        chatPopupBc.postMessage({ type: "clear_pins" });
+                    }
                 };
             }
             if (hidePinBtn) {
                 hidePinBtn.onclick = () => {
                     popupState.isPinHidden = true;
                     applyPinVisibility();
-                    if (chatPopupBc) chatPopupBc.postMessage({ type: "set_pin_hidden", hidden: true });
+                    if (isVideoPopup) {
+                        localStorage.setItem(VP_PIN_HIDDEN_KEY, "1");
+                    } else if (chatPopupBc) {
+                        chatPopupBc.postMessage({ type: "set_pin_hidden", hidden: true });
+                    }
                 };
             }
             if (pinResizer && pinPanel) {
@@ -7857,7 +8140,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 });
                 pinResizer.addEventListener("dblclick", () => {
                     pinPanel.style.height = "20%";
-                    if (chatPopupBc) chatPopupBc.postMessage({ type: "set_pin_height", percent: 20 });
+                    if (isVideoPopup) {
+                        popupState.pinHeightPct = "20%";
+                        localStorage.setItem(VP_PIN_HEIGHT_KEY, "20");
+                    } else if (chatPopupBc) {
+                        chatPopupBc.postMessage({ type: "set_pin_height", percent: 20 });
+                    }
                 });
                 window.addEventListener("mousemove", (e) => {
                     if (!drag) return;
@@ -7873,7 +8161,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     drag = false;
                     pinResizer.classList.remove("dragging");
                     const pct = parseFloat(pinPanel.style.height) || 20;
-                    if (chatPopupBc) chatPopupBc.postMessage({ type: "set_pin_height", percent: pct });
+                    if (isVideoPopup) {
+                        popupState.pinHeightPct = pct.toFixed(2) + "%";
+                        localStorage.setItem(VP_PIN_HEIGHT_KEY, String(pct.toFixed(2)));
+                    } else if (chatPopupBc) {
+                        chatPopupBc.postMessage({ type: "set_pin_height", percent: pct });
+                    }
                 });
             }
 
@@ -7887,73 +8180,67 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         }
                         return;
                     }
+                    if (msg.type === "master_audio" && isVideoPopup && videoPopupClient && !videoPopupClient.isDestroyed) {
+                        masterVolume = Number.isFinite(Number(msg.masterVolume)) ? Number(msg.masterVolume) : masterVolume;
+                        masterMuted = !!msg.masterMuted;
+                        videoPopupClient.applyAudioState();
+                        return;
+                    }
                     if (msg.type === "main_closed") {
-                        window.close();
+                        if (!isVideoPopup) window.close();
+                        return;
+                    }
+                    if (isVideoPopup && msg.type === "video_popup_state" && msg.targetPopupId === popupId && msg.payload) {
+                        applyPayloadState(msg.payload, true);
                         return;
                     }
                     if (msg.type === "state" && msg.payload) {
-                        const p = msg.payload;
-                        popupState = {
-                            channels: p.channels || [],
-                            chatMerged: !!p.chatMerged,
-                            chatSelectedIds: p.chatSelectedIds || [],
-                            isPinHidden: !!p.isPinHidden,
-                            pinHeightPct: p.pinHeightPct || "20%",
-                        };
-                        if (!hasExplicitPopupFont) {
-                            applyPopupFontSize(p.fontSize || 20, false);
-                        }
-                        if (pinPanel) pinPanel.style.height = popupState.pinHeightPct;
-                        if (pinTitle) {
-                            if (popupState.chatMerged) {
-                                pinTitle.textContent = "📌 통합 스트리머 · 매니저";
-                            } else {
-                                const cur = popupState.channels.find(c => c.id === popupState.chatSelectedIds[0]);
-                                pinTitle.textContent = cur ? `📌 스트리머 · 매니저 (${cur.name})` : "📌 스트리머 · 매니저";
-                            }
-                        }
-                        renderPopupBar();
-                        applyPinVisibility();
-                        if (Array.isArray(p.mainLogs)) {
-                            msgsEl.innerHTML = "";
-                            p.mainLogs.forEach(appendPopupChat);
-                            autoScrollMain = true;
-                            msgsEl.scrollTop = msgsEl.scrollHeight;
-                        }
-                        if (Array.isArray(p.pinLogs)) {
-                            pinList.innerHTML = "";
-                            if (p.pinLogs.length === 0) {
-                                pinList.innerHTML = `<div class="pinned-empty">스트리머·매니저 채팅이 여기에 표시됩니다.</div>`;
-                            } else {
-                                p.pinLogs.forEach(appendPopupPin);
-                            }
-                            autoScrollPin = true;
-                            if (!popupState.isPinHidden) pinList.scrollTop = pinList.scrollHeight;
-                        }
+                        applyPayloadState(msg.payload, !isVideoPopup);
                         return;
                     }
                     if (msg.type === "chat" && msg.entry) {
+                        if (isVideoPopup && document.body.classList.contains("focus-chat-hidden")) return;
                         if (new Set(popupState.chatSelectedIds).has(msg.entry.channelId)) {
                             appendPopupChat(msg.entry);
                         }
                     } else if (msg.type === "pin" && msg.entry) {
+                        if (isVideoPopup && document.body.classList.contains("focus-chat-hidden")) return;
                         if (new Set(popupState.chatSelectedIds).has(msg.entry.channelId)) {
                             appendPopupPin(msg.entry);
                         }
                     }
                 };
-                chatPopupBc.postMessage({ type: "popup_ready" });
             }
+
             window.addEventListener("keydown", (e) => {
                 if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable) return;
+                if (isVideoPopup && document.body.classList.contains("focus-chat-hidden")) return;
                 if (e.key === "-" || e.key === "_") applyPopupFontSize(popupFontSize - 1, true);
                 if (e.key === "+" || e.key === "=") applyPopupFontSize(popupFontSize + 1, true);
             });
             window.addEventListener("resize", () => {
-                if (barWrap) barWrap.classList.toggle("has-overflow", bar.scrollHeight > 34);
+                refreshOverflow();
                 if (autoScrollMain) msgsEl.scrollTop = msgsEl.scrollHeight;
-                if (!popupState.isPinHidden && autoScrollPin) pinList.scrollTop = pinList.scrollHeight;
+                if (!popupState.isPinHidden && autoScrollPin && pinList) pinList.scrollTop = pinList.scrollHeight;
             });
+
+            return {
+                requestVideoPopupState,
+                onShown() {
+                    refreshOverflow();
+                    if (autoScrollMain) msgsEl.scrollTop = msgsEl.scrollHeight;
+                    if (!popupState.isPinHidden && autoScrollPin && pinList) pinList.scrollTop = pinList.scrollHeight;
+                },
+            };
+        }
+
+        function initChatPopupMode() {
+            document.body.classList.add("focus-mode", "chat-popup-mode");
+            document.title = "치지직 분리 채팅창";
+            createPopupChatController({ mode: "chat_popup" });
+            if (chatPopupBc) {
+                chatPopupBc.postMessage({ type: "popup_ready" });
+            }
             window.addEventListener("beforeunload", () => {
                 if (chatPopupBc) {
                     try { chatPopupBc.postMessage({ type: "popup_closed" }); } catch (e) {}
@@ -7961,8 +8248,156 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             });
         }
 
+        function initVideoPopupMode(targetChannelId) {
+            const targetCid = String(targetChannelId || "").trim();
+            if (!targetCid) {
+                document.title = "치지직 새 창 영상";
+                return;
+            }
+            const chObj = activeChannels.find(c => c.id === targetCid) || { id: targetCid, name: targetCid };
+            const popupId = "vp_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+
+            document.body.classList.add("focus-mode", "video-popup-mode", "focus-chat-hidden");
+            document.title = `${chObj.name} - 치지직 새 창 영상`;
+
+            if (focusRadioDockEl) focusRadioDockEl.style.display = "none";
+
+            focusChatOverlay = loadSavedBoolFlag(FOCUS_CHAT_OVERLAY_KEY, false);
+            document.body.classList.toggle("focus-chat-overlay", !!focusChatOverlay);
+            applyFocusOverlayStyle(focusOverlayAlphaPct, focusOverlayStrokePx, false);
+            const savedWidth = Number(localStorage.getItem(FOCUS_CHAT_WIDTH_KEY));
+            if (Number.isFinite(savedWidth) && savedWidth >= 220) {
+                applyFocusChatWidth(savedWidth, false);
+            }
+
+            const dummyContainer = document.createElement("div");
+            videoPopupClient = new ChatClient(chObj, dummyContainer, { videoOnly: true });
+            if (videoPopupClient.closeVideoBtn) videoPopupClient.closeVideoBtn.style.display = "none";
+            if (videoPopupClient.focusVideoBtn) videoPopupClient.focusVideoBtn.style.display = "none";
+            if (focusVideoGridEl) {
+                focusVideoGridEl.innerHTML = "";
+                focusVideoGridEl.setAttribute("data-count", "1");
+                focusVideoGridEl.classList.remove("focus-dense-right");
+                videoPopupClient.videoPanelEl.classList.remove("hidden");
+                videoPopupClient.videoPanelEl.classList.add("focus-right-col");
+                focusVideoGridEl.appendChild(videoPopupClient.videoPanelEl);
+            }
+            videoPopupClient.setVideoOpen(true);
+
+            const popupChatCtrl = createPopupChatController({
+                mode: "video_popup",
+                popupId,
+                defaultChannelId: chObj.id,
+            });
+            let videoPopupHasSubscribed = false;
+
+            renderVideoPopupHud = () => {
+                const chatHiddenNow = document.body.classList.contains("focus-chat-hidden");
+                if (focusChatExpandBtnEl) {
+                    focusChatExpandBtnEl.textContent = chatHiddenNow ? "◀" : "▶";
+                    focusChatExpandBtnEl.title = chatHiddenNow ? "채팅창 펼치기" : "채팅창 접기";
+                    focusChatExpandBtnEl.setAttribute("aria-expanded", chatHiddenNow ? "false" : "true");
+                }
+                if (chatHiddenNow || !focusChatOverlay) {
+                    document.body.classList.remove("alt-passthrough");
+                }
+                if (!focusVideoHudEl) return;
+                focusVideoHudEl.innerHTML = "";
+
+                const fsBtn = document.createElement("button");
+                fsBtn.type = "button";
+                const isFsNow = !!document.fullscreenElement;
+                fsBtn.className = `focus-hud-chip fs-btn${isFsNow ? " active" : ""}`;
+                fsBtn.textContent = isFsNow ? "⛶ 창으로" : "⛶ 전체화면";
+                fsBtn.title = "OS 전체화면 켜기/끄기";
+                fsBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    toggleOsFullscreen();
+                };
+                focusVideoHudEl.appendChild(fsBtn);
+
+                const overlayBtn = document.createElement("button");
+                overlayBtn.type = "button";
+                overlayBtn.className = `focus-hud-chip overlay-btn${focusChatOverlay ? " active" : ""}`;
+                overlayBtn.textContent = "◫ 채팅 오버레이";
+                overlayBtn.title = focusChatOverlay
+                    ? "켜짐: 영상을 화면 100%로 깔고 채팅을 반투명 오버레이로 표시 (Alt 홀드: 뒤 클릭)"
+                    : "꺼짐: 영상과 채팅을 나란히 배치";
+                overlayBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    focusChatOverlay = !focusChatOverlay;
+                    localStorage.setItem(FOCUS_CHAT_OVERLAY_KEY, focusChatOverlay ? "1" : "0");
+                    document.body.classList.toggle("focus-chat-overlay", !!focusChatOverlay);
+                    if (!focusChatOverlay) closeFocusOverlayPopover();
+                    renderVideoPopupHud();
+                    wakeFocusHud();
+                };
+                focusVideoHudEl.appendChild(overlayBtn);
+
+                if (focusChatOverlay) {
+                    const isPopOpen = !!(focusOverlayPopoverEl && focusOverlayPopoverEl.classList.contains("open"));
+                    const styleBtn = document.createElement("button");
+                    styleBtn.type = "button";
+                    styleBtn.className = `focus-hud-chip style-btn${isPopOpen ? " active" : ""}`;
+                    styleBtn.textContent = "🎨";
+                    styleBtn.title = "채팅 오버레이 배경 투명도 · 글자 테두리 설정";
+                    styleBtn.onclick = (e) => {
+                        e.stopPropagation();
+                        if (!focusOverlayPopoverEl) return;
+                        const nextOpen = !focusOverlayPopoverEl.classList.contains("open");
+                        focusOverlayPopoverEl.classList.toggle("open", nextOpen);
+                        styleBtn.classList.toggle("active", nextOpen);
+                        wakeFocusHud();
+                    };
+                    focusVideoHudEl.appendChild(styleBtn);
+                }
+
+                const chatToggleBtn = document.createElement("button");
+                chatToggleBtn.type = "button";
+                chatToggleBtn.className = `focus-hud-chip${!chatHiddenNow ? " active" : ""}`;
+                chatToggleBtn.textContent = chatHiddenNow ? "💬 펼치기" : "💬 채팅";
+                chatToggleBtn.title = chatHiddenNow ? "접힌 채팅창 펼치기 (어떤 채널 채팅이든 선택 가능)" : "새 창 채팅창 접기";
+                chatToggleBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    toggleVideoPopupChat();
+                };
+                focusVideoHudEl.appendChild(chatToggleBtn);
+            };
+
+            toggleVideoPopupChat = (forceShow) => {
+                const isHiddenNow = document.body.classList.contains("focus-chat-hidden");
+                const nextShow = typeof forceShow === "boolean" ? forceShow : isHiddenNow;
+                document.body.classList.toggle("focus-chat-hidden", !nextShow);
+                document.body.classList.toggle("focus-chat-overlay", !!focusChatOverlay);
+                if (!nextShow) closeFocusOverlayPopover();
+                if (nextShow && popupChatCtrl) {
+                    popupChatCtrl.requestVideoPopupState(true);
+                    videoPopupHasSubscribed = true;
+                    requestAnimationFrame(() => popupChatCtrl.onShown());
+                } else if (!nextShow && videoPopupHasSubscribed && chatPopupBc) {
+                    try { chatPopupBc.postMessage({ type: "video_popup_unsubscribe", popupId }); } catch (e) {}
+                }
+                renderVideoPopupHud();
+                wakeFocusHud();
+            };
+
+            renderVideoPopupHud();
+            wakeFocusHud();
+
+            window.addEventListener("beforeunload", () => {
+                if (chatPopupBc) {
+                    try { chatPopupBc.postMessage({ type: "video_popup_unsubscribe", popupId }); } catch (e) {}
+                }
+                if (videoPopupClient && !videoPopupClient.isDestroyed) {
+                    try { videoPopupClient.destroy(); } catch (e) {}
+                }
+            });
+        }
+
         if (IS_CHAT_POPUP) {
             initChatPopupMode();
+        } else if (IS_VIDEO_POPUP) {
+            initVideoPopupMode(VIDEO_POPUP_CHANNEL_ID);
         } else {
             applyFontSize(currentFontSize);
             syncLayout();
