@@ -11,7 +11,7 @@ import webbrowser
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-APP_VERSION = "v56"
+APP_VERSION = "v57"
 GITHUB_REPO = "SiwonH/chzzk-multiview-chat"
 GITHUB_ASSET_NAME = "chzzk_chat.py"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15"
@@ -3152,8 +3152,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         function getFocusAutoQuality(count) {
             if (count <= 1) return 0;     // 1분할: 원본
-            if (count <= 4) return 720;   // 2~4분할: 720p
-            return 480;                   // 5분할+(6분할): 480p
+            if (count <= 3) return 720;   // 2~3분할: 720p
+            if (count === 4) return 480;  // 4분할: 480p
+            return 360;                   // 5~6분할: 360p
         }
 
         function syncTopHudClearance() {
