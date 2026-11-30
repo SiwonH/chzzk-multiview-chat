@@ -11,7 +11,7 @@ import webbrowser
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-APP_VERSION = "v57"
+APP_VERSION = "v58"
 GITHUB_REPO = "SiwonH/chzzk-multiview-chat"
 GITHUB_ASSET_NAME = "chzzk_chat.py"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15"
@@ -3354,6 +3354,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             return false;
         }
 
+        function computeNextChatSelection(currentIds, allChannelIds, action, clickedId, fallbackId) {
+            const allValid = Array.from(new Set((allChannelIds || []).filter(Boolean)));
+            const validSet = new Set(allValid);
+            let cur = Array.from(new Set((currentIds || []).filter(id => validSet.has(id))));
+            if (cur.length === 0) {
+                const fb = validSet.has(fallbackId) ? fallbackId : allValid[0];
+                if (fb) cur = [fb];
+            }
+            if (action === "toggle_all") {
+                const isAllNow = allValid.length > 0 && allValid.every(id => cur.includes(id));
+                if (isAllNow) {
+                    const fb = validSet.has(fallbackId) ? fallbackId : allValid[0];
+                    return fb ? [fb] : [];
+                }
+                return allValid.slice();
+            }
+            if (action === "toggle_one" && clickedId && validSet.has(clickedId)) {
+                if (cur.includes(clickedId)) {
+                    if (cur.length <= 1) return cur;
+                    return cur.filter(id => id !== clickedId);
+                }
+                return [...cur, clickedId];
+            }
+            return cur;
+        }
+
         function buildPopupStateForSelection(chatMerged, chatSelectedIds, includeLogs = false, fallbackFocusId = null) {
             const validIds = Array.isArray(chatSelectedIds)
                 ? chatSelectedIds.filter(id => clientMap.has(id))
@@ -3372,7 +3398,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const snap = {
                 channels,
                 focusedChannelId: fallbackId,
-                chatMerged: !!chatMerged,
+                chatMerged: sources.size >= 2,
                 chatSelectedIds: Array.from(sources),
                 fontSize: currentFontSize,
                 isPinHidden: !!(refClient && refClient.isPinHidden),
@@ -3530,11 +3556,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 } else if (msg.type === "popup_dock_back") {
                     dockBackPopupChat();
                 } else if (msg.type === "set_chat_filter" && focusedClient) {
-                    focusChatMerged = !!msg.chatMerged;
                     const valid = Array.isArray(msg.chatSelectedIds)
                         ? msg.chatSelectedIds.filter(id => clientMap.has(id))
                         : [];
                     focusChatSelectedIds = valid.length > 0 ? valid : [focusedClient.channel.id];
+                    focusChatMerged = focusChatSelectedIds.length >= 2;
                     rebuildFocusChatView();
                     broadcastPopupState(true);
                 } else if (msg.type === "set_pin_hidden" && focusedClient) {
@@ -4185,35 +4211,40 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             };
             bar.appendChild(popoutBtn);
 
+            const allIds = activeChannels.map(c => c.id);
+            const selectedSet = getFocusedChatSourceSet();
+            const isAllSelected = allIds.length > 0 && allIds.every(id => selectedSet.has(id));
+
             const mergeBtn = document.createElement("button");
             mergeBtn.type = "button";
-            mergeBtn.className = `focus-chat-chip merge-btn${focusChatMerged ? " active" : ""}`;
-            mergeBtn.textContent = focusChatMerged ? "✔ 합치기" : "합치기";
-            mergeBtn.title = focusChatMerged
-                ? "통합 채팅 끄고 현재 방송 채팅만 보기"
-                : "열려 있는 방 채팅을 시간순으로 합쳐 보기";
+            mergeBtn.className = `focus-chat-chip merge-btn${isAllSelected ? " active" : ""}`;
+            mergeBtn.textContent = isAllSelected ? "✔ 전체" : "전체";
+            mergeBtn.title = isAllSelected
+                ? "전체 선택 해제하고 현재 방송 채팅만 보기"
+                : "열려 있는 모든 스트리머 채팅 합쳐 보기";
             mergeBtn.onclick = () => {
                 if (!focusedClient) return;
-                if (focusChatMerged) {
-                    focusChatMerged = false;
-                    focusChatSelectedIds = [focusedClient.channel.id];
-                } else {
-                    focusChatMerged = true;
-                    focusChatSelectedIds = activeChannels.map(c => c.id);
-                }
+                const nextIds = computeNextChatSelection(
+                    Array.from(getFocusedChatSourceSet()),
+                    allIds,
+                    "toggle_all",
+                    null,
+                    focusedClient.channel.id
+                );
+                focusChatSelectedIds = nextIds;
+                focusChatMerged = nextIds.length >= 2;
                 rebuildFocusChatView();
             };
             bar.appendChild(mergeBtn);
 
-            const selectedSet = getFocusedChatSourceSet();
             activeChannels.forEach((ch) => {
                 const isSelected = selectedSet.has(ch.id);
                 const chip = document.createElement("button");
                 chip.type = "button";
                 chip.className = `focus-chat-chip${isSelected ? " active" : ""}`;
-                chip.title = focusChatMerged
-                    ? `'${ch.name}' 방을 합치기에 포함/제외`
-                    : `'${ch.name}' 방 채팅만 보기`;
+                chip.title = isSelected
+                    ? `'${ch.name}' 방 채팅 빼기 (최소 1개 유지)`
+                    : `'${ch.name}' 방 채팅 추가하기`;
 
                 const dot = document.createElement("span");
                 dot.className = "focus-room-dot";
@@ -4226,17 +4257,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 chip.appendChild(label);
                 chip.onclick = () => {
                     if (!focusedClient) return;
-                    if (focusChatMerged) {
-                        const exists = focusChatSelectedIds.includes(ch.id);
-                        if (exists) {
-                            if (focusChatSelectedIds.length <= 1) return;
-                            focusChatSelectedIds = focusChatSelectedIds.filter(id => id !== ch.id);
-                        } else {
-                            focusChatSelectedIds = [...focusChatSelectedIds, ch.id];
-                        }
-                    } else {
-                        focusChatSelectedIds = [ch.id];
-                    }
+                    const nextIds = computeNextChatSelection(
+                        Array.from(getFocusedChatSourceSet()),
+                        allIds,
+                        "toggle_one",
+                        ch.id,
+                        focusedClient.channel.id
+                    );
+                    focusChatSelectedIds = nextIds;
+                    focusChatMerged = nextIds.length >= 2;
                     rebuildFocusChatView();
                 };
                 bar.appendChild(chip);
@@ -4375,11 +4404,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     const c = clientMap.get(id);
                     return c && !c.isDestroyed;
                 });
-                focusChatMerged = !!preset.chatMerged && validChatIds.length > 0;
                 focusChatSelectedIds = validChatIds.length > 0 ? validChatIds : [client.channel.id];
+                focusChatMerged = focusChatSelectedIds.length >= 2;
             } else {
-                focusChatMerged = false;
                 focusChatSelectedIds = [client.channel.id];
+                focusChatMerged = false;
             }
 
             clientMap.forEach((other) => {
@@ -7989,15 +8018,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 fontUpBtn.onclick = () => applyPopupFontSize(popupFontSize + 1, true);
                 bar.appendChild(fontUpBtn);
 
+                const allIds = popupState.channels.map(c => c.id);
+                const selSet = new Set(popupState.chatSelectedIds || []);
+                const isAllSelected = allIds.length > 0 && allIds.every(id => selSet.has(id));
+
                 const mergeBtn = document.createElement("button");
                 mergeBtn.type = "button";
-                mergeBtn.className = `focus-chat-chip merge-btn${popupState.chatMerged ? " active" : ""}`;
-                mergeBtn.textContent = popupState.chatMerged ? "✔ 합치기" : "합치기";
+                mergeBtn.className = `focus-chat-chip merge-btn${isAllSelected ? " active" : ""}`;
+                mergeBtn.textContent = isAllSelected ? "✔ 전체" : "전체";
+                mergeBtn.title = isAllSelected
+                    ? "전체 선택 해제하고 기본 방 채팅만 보기"
+                    : "열려 있는 모든 스트리머 채팅 합쳐 보기";
                 mergeBtn.onclick = () => {
-                    const nextMerged = !popupState.chatMerged;
-                    const nextIds = nextMerged
-                        ? popupState.channels.map(c => c.id)
-                        : [popupState.chatSelectedIds[0] || defaultChannelId || popupState.channels[0]?.id].filter(Boolean);
+                    const nextIds = computeNextChatSelection(
+                        popupState.chatSelectedIds,
+                        allIds,
+                        "toggle_all",
+                        null,
+                        defaultChannelId || popupState.channels[0]?.id
+                    );
+                    const nextMerged = nextIds.length >= 2;
                     if (isVideoPopup) {
                         popupState.chatMerged = nextMerged;
                         popupState.chatSelectedIds = nextIds;
@@ -8010,12 +8050,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 };
                 bar.appendChild(mergeBtn);
 
-                const selSet = new Set(popupState.chatSelectedIds || []);
                 popupState.channels.forEach((ch) => {
                     const isSel = selSet.has(ch.id);
                     const chip = document.createElement("button");
                     chip.type = "button";
                     chip.className = `focus-chat-chip${isSel ? " active" : ""}`;
+                    chip.title = isSel
+                        ? `'${ch.name}' 방 채팅 빼기 (최소 1개 유지)`
+                        : `'${ch.name}' 방 채팅 추가하기`;
                     const dot = document.createElement("span");
                     dot.className = "focus-room-dot";
                     dot.style.backgroundColor = getRoomColor(ch.id);
@@ -8024,24 +8066,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     chip.appendChild(dot);
                     chip.appendChild(lbl);
                     chip.onclick = () => {
-                        let nextIds = popupState.chatSelectedIds.slice();
-                        if (popupState.chatMerged) {
-                            if (nextIds.includes(ch.id)) {
-                                if (nextIds.length <= 1) return;
-                                nextIds = nextIds.filter(id => id !== ch.id);
-                            } else {
-                                nextIds.push(ch.id);
-                            }
-                        } else {
-                            nextIds = [ch.id];
-                        }
+                        const nextIds = computeNextChatSelection(
+                            popupState.chatSelectedIds,
+                            allIds,
+                            "toggle_one",
+                            ch.id,
+                            defaultChannelId || popupState.channels[0]?.id
+                        );
+                        const nextMerged = nextIds.length >= 2;
                         if (isVideoPopup) {
+                            popupState.chatMerged = nextMerged;
                             popupState.chatSelectedIds = nextIds;
                             syncPinTitle();
                             renderPopupBar();
                             requestVideoPopupState(true);
                         } else if (chatPopupBc) {
-                            chatPopupBc.postMessage({ type: "set_chat_filter", chatMerged: popupState.chatMerged, chatSelectedIds: nextIds });
+                            chatPopupBc.postMessage({ type: "set_chat_filter", chatMerged: nextMerged, chatSelectedIds: nextIds });
                         }
                     };
                     bar.appendChild(chip);
@@ -8054,8 +8094,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 if (!p) return;
                 popupState.channels = Array.isArray(p.channels) ? p.channels : [];
                 if (applyFilterFields) {
-                    popupState.chatMerged = !!p.chatMerged;
                     popupState.chatSelectedIds = Array.isArray(p.chatSelectedIds) ? p.chatSelectedIds : [];
+                    popupState.chatMerged = popupState.chatSelectedIds.length >= 2;
                     if (!isVideoPopup) {
                         popupState.isPinHidden = !!p.isPinHidden;
                         popupState.pinHeightPct = p.pinHeightPct || "20%";
@@ -8070,6 +8110,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                             popupState.chatSelectedIds = [popupState.channels[0].id];
                         }
                     }
+                    popupState.chatMerged = popupState.chatSelectedIds.length >= 2;
                 }
                 if (!hasExplicitPopupFont && p.fontSize) {
                     applyPopupFontSize(p.fontSize || 20, false);
