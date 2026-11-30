@@ -1,6 +1,12 @@
 {
-  "latest": "v55",
+  "latest": "v56",
   "versions": [
+    {
+      "tag": "v56",
+      "date": "2026-11-30",
+      "note": "시청 모드 우클릭 '🪟 영상 새 창에서 보기' 추가 (본 창 영상 자동 끄기, 창 닫기 시 단독 종료, 새 창 우측 접이식 독립 채팅창 및 채널·합치기 자유 선택)",
+      "url": "https://github.com/SiwonH/chzzk-multiview-chat/releases/download/v56/chzzk_chat.py"
+    },
     {
       "tag": "v55",
       "date": "2026-11-29",
