@@ -1,6 +1,12 @@
 {
-  "latest": "v56",
+  "latest": "v57",
   "versions": [
+    {
+      "tag": "v57",
+      "date": "2026-11-30",
+      "note": "시청 모드 분할 수별 자동 화질 최적화 (1분할 원본 · 2~3분할 720p · 4분할 480p · 5~6분할 360p)",
+      "url": "https://github.com/SiwonH/chzzk-multiview-chat/releases/download/v57/chzzk_chat.py"
+    },
     {
       "tag": "v56",
       "date": "2026-11-30",
